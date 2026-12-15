@@ -1,0 +1,152 @@
+{
+  "dataset_rows": 30000,
+  "test_rows": 6000,
+  "feature_count": 29,
+  "benchmark": [
+    {
+      "Algoritma": "Logistic Regression",
+      "ROC_AUC": 0.7247,
+      "Recall": 0.636,
+      "Precision": 0.4168,
+      "F1_Score": 0.5036,
+      "Tertangkap": 844,
+      "Total_Kasus_Macet": 1327
+    },
+    {
+      "Algoritma": "Random Forest",
+      "ROC_AUC": 0.7767,
+      "Recall": 0.5667,
+      "Precision": 0.5147,
+      "F1_Score": 0.5395,
+      "Tertangkap": 752,
+      "Total_Kasus_Macet": 1327
+    },
+    {
+      "Algoritma": "XGBoost Classifier",
+      "ROC_AUC": 0.7815,
+      "Recall": 0.6277,
+      "Precision": 0.4636,
+      "F1_Score": 0.5333,
+      "Tertangkap": 833,
+      "Total_Kasus_Macet": 1327
+    }
+  ],
+  "feature_importance": [
+    {
+      "fitur": "LIMIT_BAL",
+      "importance": 0.015033
+    },
+    {
+      "fitur": "SEX",
+      "importance": 0.009685
+    },
+    {
+      "fitur": "EDUCATION",
+      "importance": 0.010333
+    },
+    {
+      "fitur": "MARRIAGE",
+      "importance": 0.00915
+    },
+    {
+      "fitur": "AGE",
+      "importance": 0.008301
+    },
+    {
+      "fitur": "PAY_0",
+      "importance": 0.111921
+    },
+    {
+      "fitur": "PAY_2",
+      "importance": 0.015333
+    },
+    {
+      "fitur": "PAY_3",
+      "importance": 0.013238
+    },
+    {
+      "fitur": "PAY_4",
+      "importance": 0.010625
+    },
+    {
+      "fitur": "PAY_5",
+      "importance": 0.009612
+    },
+    {
+      "fitur": "PAY_6",
+      "importance": 0.008998
+    },
+    {
+      "fitur": "BILL_AMT1",
+      "importance": 0.013863
+    },
+    {
+      "fitur": "BILL_AMT2",
+      "importance": 0.012136
+    },
+    {
+      "fitur": "BILL_AMT3",
+      "importance": 0.010127
+    },
+    {
+      "fitur": "BILL_AMT4",
+      "importance": 0.010158
+    },
+    {
+      "fitur": "BILL_AMT5",
+      "importance": 0.012011
+    },
+    {
+      "fitur": "BILL_AMT6",
+      "importance": 0.008577
+    },
+    {
+      "fitur": "PAY_AMT1",
+      "importance": 0.018676
+    },
+    {
+      "fitur": "PAY_AMT2",
+      "importance": 0.015833
+    },
+    {
+      "fitur": "PAY_AMT3",
+      "importance": 0.014956
+    },
+    {
+      "fitur": "PAY_AMT4",
+      "importance": 0.009902
+    },
+    {
+      "fitur": "PAY_AMT5",
+      "importance": 0.009478
+    },
+    {
+      "fitur": "PAY_AMT6",
+      "importance": 0.013198
+    },
+    {
+      "fitur": "UTILIZATION_RATIO_1",
+      "importance": 0.017712
+    },
+    {
+      "fitur": "AVG_UTILIZATION_6M",
+      "importance": 0.013818
+    },
+    {
+      "fitur": "PAYMENT_DEFICIT_1",
+      "importance": 0.010619
+    },
+    {
+      "fitur": "PAY_TO_BILL_RATIO_6M",
+      "importance": 0.012277
+    },
+    {
+      "fitur": "AVG_PAY_DELAY_6M",
+      "importance": 0.054608
+    },
+    {
+      "fitur": "MAX_PAY_DELAY_6M",
+      "importance": 0.519821
+    }
+  ]
+}

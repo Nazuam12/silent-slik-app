@@ -1,8 +1,8 @@
 import json
+from pathlib import Path
+import joblib
 import numpy as np
 import pandas as pd
-import joblib
-import xgboost as xgb
 
 RAW_REQUIRED_COLUMNS = [
     "LIMIT_BAL", "SEX", "EDUCATION", "MARRIAGE", "AGE",
@@ -11,129 +11,129 @@ RAW_REQUIRED_COLUMNS = [
     "PAY_AMT1", "PAY_AMT2", "PAY_AMT3", "PAY_AMT4", "PAY_AMT5", "PAY_AMT6",
 ]
 
+MAX_CSV_BYTES = 5 * 1024 * 1024  # Batas 5 MB untuk mencegah kehabisan memori
+MAX_BATCH_ROWS = 10_000          # Batas 10.000 baris per sekali unggah
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
-def load_model_artifacts(
+
+def load_artifacts(
     model_path: str = "model_xgb_silentslik.pkl",
     features_path: str = "feature_columns_silentslik.pkl",
+    metadata_path: str = "model_metadata.json",
 ):
-    """Memuat model XGBoost dan daftar urutan kolom fitur."""
+    """Memuat model, urutan 29 fitur, dan metadata evaluasi secara terverifikasi."""
     model = joblib.load(model_path)
-    feature_columns = joblib.load(features_path)
-    return model, feature_columns
+    feature_columns = list(joblib.load(features_path))
+
+    if hasattr(model, "n_features_in_") and len(feature_columns) != int(model.n_features_in_):
+        raise ValueError(
+            f"Skema fitur tidak sinkron: artefak fitur={len(feature_columns)}, model={model.n_features_in_}"
+        )
+
+    metadata = {}
+    meta_file = Path(metadata_path)
+    if meta_file.exists():
+        metadata = json.loads(meta_file.read_text(encoding="utf-8"))
+
+    return model, feature_columns, metadata
 
 
-def validate_raw_dataframe(df: pd.DataFrame) -> tuple[bool, list[str]]:
-    """Memeriksa kelengkapan 23 kolom input mentah sebelum rekayasa fitur."""
+def validate_batch_dataframe(df: pd.DataFrame) -> tuple[bool, str]:
+    """Validasi struktur kolom, jumlah baris, dan nilai numerik pada input batch."""
+    if df.empty:
+        return False, "File CSV kosong. Unggah file dengan minimal 1 baris data nasabah."
+
+    if len(df) > MAX_BATCH_ROWS:
+        return False, f"Jumlah baris melebihi batas maksimum ({MAX_BATCH_ROWS:,} baris per unggahan)."
+
     missing = [col for col in RAW_REQUIRED_COLUMNS if col not in df.columns]
-    return len(missing) == 0, missing
+    if missing:
+        return False, f"Kolom wajib tidak ditemukan: {', '.join(missing)}"
+
+    numeric_subset = df[RAW_COLUMNS_FOR_NUMERIC_CHECK].apply(pd.to_numeric, errors="coerce")
+    if numeric_subset.isnull().any().any():
+        bad_cols = numeric_subset.columns[numeric_subset.isnull().any()].tolist()
+        return False, f"Terdapat nilai non-numerik atau kosong pada kolom: {', '.join(bad_cols)}"
+
+    if (numeric_subset["LIMIT_BAL"] <= 0).any():
+        return False, "Nilai LIMIT_BAL harus lebih besar dari 0 pada seluruh baris."
+
+    return True, ""
 
 
-def transform_features(df_raw: pd.DataFrame, feature_columns: list[str], model=None) -> pd.DataFrame:
-    """
-    Menjalankan pembersihan kategori, rekayasa 3 fitur domain,
-    serta penyelarasan urutan dan tipe data sesuai booster XGBoost.
-    """
-    df = df_raw.copy()
+RAW_COLUMNS_FOR_NUMERIC_CHECK = list(RAW_REQUIRED_COLUMNS)
 
-    # 1. Konsistensi pembersihan kategori
-    df["EDUCATION"] = df["EDUCATION"].replace({0: 4, 5: 4, 6: 4})
-    df["MARRIAGE"] = df["MARRIAGE"].replace({0: 3})
 
-    # 2. Rekayasa fitur finansial
-    df["UTILIZATION_RATIO_1"] = np.where(
-        df["LIMIT_BAL"] > 0,
-        df["BILL_AMT1"] / df["LIMIT_BAL"],
-        0.0,
-    )
+def transform_features(df_raw: pd.DataFrame, feature_columns: list[str]) -> pd.DataFrame:
+    """Transformasi deterministik 23 kolom dasar menjadi 29 fitur siap inferensi."""
+    df = df_raw[RAW_REQUIRED_COLUMNS].copy()
+
+    for col in RAW_REQUIRED_COLUMNS:
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+
+    df["LIMIT_BAL"] = df["LIMIT_BAL"].clip(lower=1.0)
+    df["AGE"] = df["AGE"].clip(lower=18, upper=100)
+    df["EDUCATION"] = df["EDUCATION"].where(df["EDUCATION"].isin([1, 2, 3, 4]), 4)
+    df["MARRIAGE"] = df["MARRIAGE"].where(df["MARRIAGE"].isin([1, 2, 3]), 3)
+
+    bill_cols = [f"BILL_AMT{i}" for i in range(1, 7)]
+    pay_amt_cols = [f"PAY_AMT{i}" for i in range(1, 7)]
+    pay_status_cols = ["PAY_0", "PAY_2", "PAY_3", "PAY_4", "PAY_5", "PAY_6"]
+
+    safe_limit = df["LIMIT_BAL"]
+    df["UTILIZATION_RATIO_1"] = df["BILL_AMT1"] / safe_limit
+    df["AVG_UTILIZATION_6M"] = df[bill_cols].mean(axis=1) / safe_limit
     df["PAYMENT_DEFICIT_1"] = df["BILL_AMT1"] - df["PAY_AMT1"]
 
-    pay_cols = ["PAY_0", "PAY_2", "PAY_3", "PAY_4", "PAY_5", "PAY_6"]
-    df["AVG_PAY_DELAY_6M"] = df[pay_cols].mean(axis=1)
+    total_bill_6m = df[bill_cols].clip(lower=0.0).sum(axis=1)
+    total_pay_6m = df[pay_amt_cols].clip(lower=0.0).sum(axis=1)
+    df["PAY_TO_BILL_RATIO_6M"] = total_pay_6m / (total_bill_6m + 1.0)
 
-    # 3. Tentukan urutan kolom target dari booster jika tersedia
-    target_cols = list(feature_columns)
-    feature_types = None
-    pandas_cats = None
+    df["AVG_PAY_DELAY_6M"] = df[pay_status_cols].mean(axis=1)
+    df["MAX_PAY_DELAY_6M"] = df[pay_status_cols].max(axis=1)
 
-    if model is not None and hasattr(model, "get_booster"):
-        booster = model.get_booster()
-        n_expected = booster.num_features()
-        if booster.feature_names and all(c in df.columns for c in booster.feature_names):
-            target_cols = list(booster.feature_names)
-        elif n_expected == len(RAW_REQUIRED_COLUMNS):
-            target_cols = list(RAW_REQUIRED_COLUMNS)
-        if booster.feature_types:
-            feature_types = list(booster.feature_types)
-        raw_cats = booster.attr("pandas_categorical")
-        if raw_cats:
-            try:
-                pandas_cats = json.loads(raw_cats)
-            except Exception:
-                pandas_cats = None
+    for col in feature_columns:
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0).astype(np.float32)
 
-    df = df[target_cols].copy()
-
-    if feature_types and "c" in feature_types and len(feature_types) == len(target_cols):
-        cat_idx = 0
-        for col, ftype in zip(target_cols, feature_types):
-            if ftype == "c":
-                if pandas_cats and cat_idx < len(pandas_cats):
-                    df[col] = pd.Categorical(df[col], categories=pandas_cats[cat_idx])
-                    cat_idx += 1
-                else:
-                    df[col] = df[col].astype("category")
-            else:
-                df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
-    else:
-        for col in target_cols:
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
-
-    return df
+    return df[feature_columns]
 
 
-def predict_risk(
+def score_applicants(
     model,
     feature_columns: list[str],
     df_raw: pd.DataFrame,
     threshold: float = 0.50,
 ) -> pd.DataFrame:
-    """Menghasilkan probabilitas gagal bayar, status keputusan, dan indikator kunci."""
-    X_processed = transform_features(df_raw, feature_columns, model=model)
+    """Menghitung probabilitas gagal bayar dan klasifikasi tindakan kredit."""
+    X_features = transform_features(df_raw, feature_columns)
+    X_matrix = X_features.to_numpy(dtype=np.float32)
+    probs = model.predict_proba(X_matrix)[:, 1]
 
-    try:
-        probs = model.predict_proba(X_processed)[:, 1]
-    except Exception:
-        # Bypass inplace_predict dengan DMatrix langsung ke Booster XGBoost
-        booster = model.get_booster()
-        dmat = xgb.DMatrix(
-            X_processed,
-            feature_names=list(X_processed.columns),
-            enable_categorical=True,
-        )
-        raw_preds = booster.predict(dmat)
-        probs = raw_preds[:, 1] if raw_preds.ndim > 1 else raw_preds
-
-    # Pastikan 3 indikator rekayasa tetap tersedia untuk kartu metrik UI
-    df_full = df_raw.copy()
-    df_full["UTILIZATION_RATIO_1"] = np.where(
-        df_full["LIMIT_BAL"] > 0,
-        df_full["BILL_AMT1"] / df_full["LIMIT_BAL"],
-        0.0,
-    )
-    df_full["PAYMENT_DEFICIT_1"] = df_full["BILL_AMT1"] - df_full["PAY_AMT1"]
-    pay_cols = ["PAY_0", "PAY_2", "PAY_3", "PAY_4", "PAY_5", "PAY_6"]
-    df_full["AVG_PAY_DELAY_6M"] = df_full[pay_cols].mean(axis=1)
-
-    result = X_processed.copy()
-    for extra_col in ["UTILIZATION_RATIO_1", "PAYMENT_DEFICIT_1", "AVG_PAY_DELAY_6M"]:
-        if extra_col not in result.columns:
-            result[extra_col] = df_full[extra_col]
-
-    result["PROBABILITAS_GAGAL_BAYAR"] = probs
-    result["SKOR_RISIKO_PERSEN"] = np.round(probs * 100, 2)
-    result["STATUS_KEPUTUSAN"] = np.where(
+    out = X_features.copy()
+    out["PROBABILITAS_MACET"] = np.round(probs, 4)
+    out["SKOR_RISIKO_PERSEN"] = np.round(probs * 100.0, 2)
+    out["TIER_RISIKO"] = np.where(
         probs >= threshold,
-        "RISIKO TINGGI (GAGAL BAYAR)",
-        np.where(probs >= threshold * 0.6, "RISIKO MENENGAH (WASPADA)", "RISIKO RENDAH (AMAN)"),
+        "TINGGI",
+        np.where(probs >= threshold * 0.60, "MENENGAH", "RENDAH"),
     )
-    return result
+    out["REKOMENDASI_TINDAKAN"] = np.where(
+        probs >= threshold,
+        "Tahan kenaikan limit & jadwalkan penagihan preventif",
+        np.where(
+            probs >= threshold * 0.60,
+            "Aktifkan pengingat jatuh tempo H-5 & pantau utilisasi",
+            "Pertahankan fasilitas & penawaran limit bertahap",
+        ),
+    )
+    return out
+
+
+def sanitize_csv_for_export(df: pd.DataFrame) -> bytes:
+    """Mencegah CSV Formula Injection sebelum file diunduh ke spreadsheet."""
+    safe_df = df.copy()
+    for col in safe_df.select_dtypes(include=["object", "string"]).columns:
+        safe_df[col] = safe_df[col].astype(str).apply(
+            lambda val: f"'{val}" if val.startswith(FORMULA_PREFIXES) else val
+        )
+    return safe_df.to_csv(index=False).encode("utf-8")
