@@ -2,6 +2,7 @@ import json
 import numpy as np
 import pandas as pd
 import joblib
+import xgboost as xgb
 
 RAW_REQUIRED_COLUMNS = [
     "LIMIT_BAL", "SEX", "EDUCATION", "MARRIAGE", "AGE",
@@ -15,7 +16,7 @@ def load_model_artifacts(
     model_path: str = "model_xgb_silentslik.pkl",
     features_path: str = "feature_columns_silentslik.pkl",
 ):
-    """Memuat model XGBoost dan daftar urutan 26 kolom fitur."""
+    """Memuat model XGBoost dan daftar urutan kolom fitur."""
     model = joblib.load(model_path)
     feature_columns = joblib.load(features_path)
     return model, feature_columns
@@ -49,15 +50,18 @@ def transform_features(df_raw: pd.DataFrame, feature_columns: list[str], model=N
     pay_cols = ["PAY_0", "PAY_2", "PAY_3", "PAY_4", "PAY_5", "PAY_6"]
     df["AVG_PAY_DELAY_6M"] = df[pay_cols].mean(axis=1)
 
-    # 3. Selaraskan urutan 26 kolom dengan booster XGBoost
-    target_cols = feature_columns
+    # 3. Tentukan urutan kolom target dari booster jika tersedia
+    target_cols = list(feature_columns)
     feature_types = None
     pandas_cats = None
 
     if model is not None and hasattr(model, "get_booster"):
         booster = model.get_booster()
-        if booster.feature_names:
+        n_expected = booster.num_features()
+        if booster.feature_names and all(c in df.columns for c in booster.feature_names):
             target_cols = list(booster.feature_names)
+        elif n_expected == len(RAW_REQUIRED_COLUMNS):
+            target_cols = list(RAW_REQUIRED_COLUMNS)
         if booster.feature_types:
             feature_types = list(booster.feature_types)
         raw_cats = booster.attr("pandas_categorical")
@@ -69,7 +73,7 @@ def transform_features(df_raw: pd.DataFrame, feature_columns: list[str], model=N
 
     df = df[target_cols].copy()
 
-    if feature_types and "c" in feature_types:
+    if feature_types and "c" in feature_types and len(feature_types) == len(target_cols):
         cat_idx = 0
         for col, ftype in zip(target_cols, feature_types):
             if ftype == "c":
@@ -98,16 +102,33 @@ def predict_risk(
 
     try:
         probs = model.predict_proba(X_processed)[:, 1]
-    except ValueError:
-        # Fallback ke array NumPy murni jika XGBoost 3.x menolak metadata DataFrame
-        X_numeric = (
-            X_processed.apply(lambda s: s.cat.codes if hasattr(s, "cat") else pd.to_numeric(s, errors="coerce"))
-            .fillna(0)
-            .to_numpy(dtype=np.float32)
+    except Exception:
+        # Bypass inplace_predict dengan DMatrix langsung ke Booster XGBoost
+        booster = model.get_booster()
+        dmat = xgb.DMatrix(
+            X_processed,
+            feature_names=list(X_processed.columns),
+            enable_categorical=True,
         )
-        probs = model.predict_proba(X_numeric)[:, 1]
+        raw_preds = booster.predict(dmat)
+        probs = raw_preds[:, 1] if raw_preds.ndim > 1 else raw_preds
+
+    # Pastikan 3 indikator rekayasa tetap tersedia untuk kartu metrik UI
+    df_full = df_raw.copy()
+    df_full["UTILIZATION_RATIO_1"] = np.where(
+        df_full["LIMIT_BAL"] > 0,
+        df_full["BILL_AMT1"] / df_full["LIMIT_BAL"],
+        0.0,
+    )
+    df_full["PAYMENT_DEFICIT_1"] = df_full["BILL_AMT1"] - df_full["PAY_AMT1"]
+    pay_cols = ["PAY_0", "PAY_2", "PAY_3", "PAY_4", "PAY_5", "PAY_6"]
+    df_full["AVG_PAY_DELAY_6M"] = df_full[pay_cols].mean(axis=1)
 
     result = X_processed.copy()
+    for extra_col in ["UTILIZATION_RATIO_1", "PAYMENT_DEFICIT_1", "AVG_PAY_DELAY_6M"]:
+        if extra_col not in result.columns:
+            result[extra_col] = df_full[extra_col]
+
     result["PROBABILITAS_GAGAL_BAYAR"] = probs
     result["SKOR_RISIKO_PERSEN"] = np.round(probs * 100, 2)
     result["STATUS_KEPUTUSAN"] = np.where(
