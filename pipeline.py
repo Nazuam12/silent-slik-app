@@ -1,3 +1,4 @@
+import json
 import numpy as np
 import pandas as pd
 import joblib
@@ -29,7 +30,7 @@ def validate_raw_dataframe(df: pd.DataFrame) -> tuple[bool, list[str]]:
 def transform_features(df_raw: pd.DataFrame, feature_columns: list[str], model=None) -> pd.DataFrame:
     """
     Menjalankan pembersihan kategori, rekayasa 3 fitur domain,
-    serta penyelarasan urutan dan tipe data (dtype) sesuai booster XGBoost.
+    serta penyelarasan urutan dan tipe data sesuai booster XGBoost.
     """
     df = df_raw.copy()
 
@@ -48,9 +49,10 @@ def transform_features(df_raw: pd.DataFrame, feature_columns: list[str], model=N
     pay_cols = ["PAY_0", "PAY_2", "PAY_3", "PAY_4", "PAY_5", "PAY_6"]
     df["AVG_PAY_DELAY_6M"] = df[pay_cols].mean(axis=1)
 
-    # 3. Selaraskan urutan kolom & tipe data dengan booster XGBoost
+    # 3. Selaraskan urutan 26 kolom dengan booster XGBoost
     target_cols = feature_columns
     feature_types = None
+    pandas_cats = None
 
     if model is not None and hasattr(model, "get_booster"):
         booster = model.get_booster()
@@ -58,13 +60,24 @@ def transform_features(df_raw: pd.DataFrame, feature_columns: list[str], model=N
             target_cols = list(booster.feature_names)
         if booster.feature_types:
             feature_types = list(booster.feature_types)
+        raw_cats = booster.attr("pandas_categorical")
+        if raw_cats:
+            try:
+                pandas_cats = json.loads(raw_cats)
+            except Exception:
+                pandas_cats = None
 
     df = df[target_cols].copy()
 
-    if feature_types and len(feature_types) == len(target_cols):
+    if feature_types and "c" in feature_types:
+        cat_idx = 0
         for col, ftype in zip(target_cols, feature_types):
             if ftype == "c":
-                df[col] = df[col].astype("category")
+                if pandas_cats and cat_idx < len(pandas_cats):
+                    df[col] = pd.Categorical(df[col], categories=pandas_cats[cat_idx])
+                    cat_idx += 1
+                else:
+                    df[col] = df[col].astype("category")
             else:
                 df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
     else:
@@ -82,7 +95,17 @@ def predict_risk(
 ) -> pd.DataFrame:
     """Menghasilkan probabilitas gagal bayar, status keputusan, dan indikator kunci."""
     X_processed = transform_features(df_raw, feature_columns, model=model)
-    probs = model.predict_proba(X_processed)[:, 1]
+
+    try:
+        probs = model.predict_proba(X_processed)[:, 1]
+    except ValueError:
+        # Fallback ke array NumPy murni jika XGBoost 3.x menolak metadata DataFrame
+        X_numeric = (
+            X_processed.apply(lambda s: s.cat.codes if hasattr(s, "cat") else pd.to_numeric(s, errors="coerce"))
+            .fillna(0)
+            .to_numpy(dtype=np.float32)
+        )
+        probs = model.predict_proba(X_numeric)[:, 1]
 
     result = X_processed.copy()
     result["PROBABILITAS_GAGAL_BAYAR"] = probs
