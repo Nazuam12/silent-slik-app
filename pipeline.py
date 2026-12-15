@@ -26,20 +26,18 @@ def validate_raw_dataframe(df: pd.DataFrame) -> tuple[bool, list[str]]:
     return len(missing) == 0, missing
 
 
-def transform_features(df_raw: pd.DataFrame, feature_columns: list[str]) -> pd.DataFrame:
+def transform_features(df_raw: pd.DataFrame, feature_columns: list[str], model=None) -> pd.DataFrame:
     """
-    Menjalankan pembersihan kategori & rekayasa 3 fitur domain:
-    1. UTILIZATION_RATIO_1 : Rasio pemakaian limit bulan terakhir
-    2. PAYMENT_DEFICIT_1   : Selisih tagihan dan pembayaran bulan terakhir
-    3. AVG_PAY_DELAY_6M    : Rata-rata status keterlambatan 6 bulan terakhir
+    Menjalankan pembersihan kategori, rekayasa 3 fitur domain,
+    serta penyelarasan urutan dan tipe data (dtype) sesuai booster XGBoost.
     """
     df = df_raw.copy()
 
-    # 1. Konsistensi pembersihan kategori (mencegah training-serving skew)
+    # 1. Konsistensi pembersihan kategori
     df["EDUCATION"] = df["EDUCATION"].replace({0: 4, 5: 4, 6: 4})
     df["MARRIAGE"] = df["MARRIAGE"].replace({0: 3})
 
-    # 2. Rekayasa fitur finansial (dengan proteksi pembagian nol)
+    # 2. Rekayasa fitur finansial
     df["UTILIZATION_RATIO_1"] = np.where(
         df["LIMIT_BAL"] > 0,
         df["BILL_AMT1"] / df["LIMIT_BAL"],
@@ -50,8 +48,30 @@ def transform_features(df_raw: pd.DataFrame, feature_columns: list[str]) -> pd.D
     pay_cols = ["PAY_0", "PAY_2", "PAY_3", "PAY_4", "PAY_5", "PAY_6"]
     df["AVG_PAY_DELAY_6M"] = df[pay_cols].mean(axis=1)
 
-    # 3. Pastikan urutan 26 kolom identik dengan X_train
-    return df[feature_columns]
+    # 3. Selaraskan urutan kolom & tipe data dengan booster XGBoost
+    target_cols = feature_columns
+    feature_types = None
+
+    if model is not None and hasattr(model, "get_booster"):
+        booster = model.get_booster()
+        if booster.feature_names:
+            target_cols = list(booster.feature_names)
+        if booster.feature_types:
+            feature_types = list(booster.feature_types)
+
+    df = df[target_cols].copy()
+
+    if feature_types and len(feature_types) == len(target_cols):
+        for col, ftype in zip(target_cols, feature_types):
+            if ftype == "c":
+                df[col] = df[col].astype("category")
+            else:
+                df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
+    else:
+        for col in target_cols:
+            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
+
+    return df
 
 
 def predict_risk(
@@ -61,7 +81,7 @@ def predict_risk(
     threshold: float = 0.50,
 ) -> pd.DataFrame:
     """Menghasilkan probabilitas gagal bayar, status keputusan, dan indikator kunci."""
-    X_processed = transform_features(df_raw, feature_columns)
+    X_processed = transform_features(df_raw, feature_columns, model=model)
     probs = model.predict_proba(X_processed)[:, 1]
 
     result = X_processed.copy()
