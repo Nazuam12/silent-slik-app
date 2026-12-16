@@ -11,8 +11,8 @@ RAW_REQUIRED_COLUMNS = [
     "PAY_AMT1", "PAY_AMT2", "PAY_AMT3", "PAY_AMT4", "PAY_AMT5", "PAY_AMT6",
 ]
 
-MAX_CSV_BYTES = 5 * 1024 * 1024  # Batas 5 MB untuk mencegah kehabisan memori
-MAX_BATCH_ROWS = 10_000          # Batas 10.000 baris per sekali unggah
+MAX_CSV_BYTES = 10 * 1024 * 1024  # Batas unggahan maksimum 10 MB
+MAX_BATCH_ROWS = 10_000
 FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -21,13 +21,13 @@ def load_artifacts(
     features_path: str = "feature_columns_silentslik.pkl",
     metadata_path: str = "model_metadata.json",
 ):
-    """Memuat model, urutan 29 fitur, dan metadata evaluasi secara terverifikasi."""
+    """Memuat model XGBoost, skema 29 fitur, dan metadata evaluasi terverifikasi."""
     model = joblib.load(model_path)
     feature_columns = list(joblib.load(features_path))
 
     if hasattr(model, "n_features_in_") and len(feature_columns) != int(model.n_features_in_):
         raise ValueError(
-            f"Skema fitur tidak sinkron: artefak fitur={len(feature_columns)}, model={model.n_features_in_}"
+            f"Skema fitur tidak sinkron: artefak={len(feature_columns)}, model={model.n_features_in_}"
         )
 
     metadata = {}
@@ -38,30 +38,46 @@ def load_artifacts(
     return model, feature_columns, metadata
 
 
-def validate_batch_dataframe(df: pd.DataFrame) -> tuple[bool, str]:
-    """Validasi struktur kolom, jumlah baris, dan nilai numerik pada input batch."""
-    if df.empty:
-        return False, "File CSV kosong. Unggah file dengan minimal 1 baris data nasabah."
+def validate_uploaded_file(uploaded_file) -> tuple[bool, str]:
+    """Validasi ekstensi berkas dan batas ukuran unggahan di trust boundary."""
+    if uploaded_file is None:
+        return False, "Tidak ada berkas yang dipilih."
 
-    if len(df) > MAX_BATCH_ROWS:
-        return False, f"Jumlah baris melebihi batas maksimum ({MAX_BATCH_ROWS:,} baris per unggahan)."
+    filename = str(getattr(uploaded_file, "name", "")).strip().lower()
+    if not filename.endswith(".csv"):
+        return False, "Format berkas ditolak. Unggah berkas berekstensi .csv yang dipisahkan koma."
 
-    missing = [col for col in RAW_REQUIRED_COLUMNS if col not in df.columns]
-    if missing:
-        return False, f"Kolom wajib tidak ditemukan: {', '.join(missing)}"
+    file_size = int(getattr(uploaded_file, "size", 0))
+    if file_size <= 0:
+        return False, "Berkas CSV kosong (0 byte). Pastikan berkas berisi header dan data nasabah."
 
-    numeric_subset = df[RAW_COLUMNS_FOR_NUMERIC_CHECK].apply(pd.to_numeric, errors="coerce")
-    if numeric_subset.isnull().any().any():
-        bad_cols = numeric_subset.columns[numeric_subset.isnull().any()].tolist()
-        return False, f"Terdapat nilai non-numerik atau kosong pada kolom: {', '.join(bad_cols)}"
-
-    if (numeric_subset["LIMIT_BAL"] <= 0).any():
-        return False, "Nilai LIMIT_BAL harus lebih besar dari 0 pada seluruh baris."
+    if file_size > MAX_CSV_BYTES:
+        return False, "Ukuran berkas melebihi batas maksimum 10 MB."
 
     return True, ""
 
 
-RAW_COLUMNS_FOR_NUMERIC_CHECK = list(RAW_REQUIRED_COLUMNS)
+def validate_batch_dataframe(df: pd.DataFrame) -> tuple[bool, str]:
+    """Validasi struktur 23 kolom wajib, batas baris, dan integritas angka."""
+    if df.empty:
+        return False, "Berkas CSV tidak memiliki baris data. Isi minimal 1 baris data nasabah."
+
+    if len(df) > MAX_BATCH_ROWS:
+        return False, f"Jumlah baris melebihi batas maksimum ({MAX_BATCH_ROWS:,} nasabah per unggahan)."
+
+    missing = [col for col in RAW_REQUIRED_COLUMNS if col not in df.columns]
+    if missing:
+        return False, f"Kolom wajib belum lengkap: {', '.join(missing)}"
+
+    numeric_subset = df[RAW_REQUIRED_COLUMNS].apply(pd.to_numeric, errors="coerce")
+    if numeric_subset.isnull().any().any():
+        bad_cols = numeric_subset.columns[numeric_subset.isnull().any()].tolist()
+        return False, f"Ditemukan nilai kosong atau bukan angka pada kolom: {', '.join(bad_cols)}"
+
+    if (numeric_subset["LIMIT_BAL"] <= 0).any():
+        return False, "Nilai LIMIT_BAL harus lebih besar dari 0 pada semua baris nasabah."
+
+    return True, ""
 
 
 def transform_features(df_raw: pd.DataFrame, feature_columns: list[str]) -> pd.DataFrame:
@@ -104,7 +120,7 @@ def score_applicants(
     df_raw: pd.DataFrame,
     threshold: float = 0.50,
 ) -> pd.DataFrame:
-    """Menghitung probabilitas gagal bayar dan klasifikasi tindakan kredit."""
+    """Menghitung probabilitas gagal bayar dan tier keputusan underwriting."""
     X_features = transform_features(df_raw, feature_columns)
     X_matrix = X_features.to_numpy(dtype=np.float32)
     probs = model.predict_proba(X_matrix)[:, 1]
@@ -119,18 +135,18 @@ def score_applicants(
     )
     out["REKOMENDASI_TINDAKAN"] = np.where(
         probs >= threshold,
-        "Tahan kenaikan limit & jadwalkan penagihan preventif",
+        "Bekukan kenaikan limit sementara & jadwalkan penagihan preventif",
         np.where(
             probs >= threshold * 0.60,
-            "Aktifkan pengingat jatuh tempo H-5 & pantau utilisasi",
-            "Pertahankan fasilitas & penawaran limit bertahap",
+            "Aktifkan pengingat jatuh tempo H-5 & batasi penarikan tunai",
+            "Pertahankan fasilitas aktif & tawarkan kenaikan limit bertahap",
         ),
     )
     return out
 
 
 def sanitize_csv_for_export(df: pd.DataFrame) -> bytes:
-    """Mencegah CSV Formula Injection sebelum file diunduh ke spreadsheet."""
+    """Mencegah CSV Formula Injection sebelum berkas diunduh ke aplikasi spreadsheet."""
     safe_df = df.copy()
     for col in safe_df.select_dtypes(include=["object", "string"]).columns:
         safe_df[col] = safe_df[col].astype(str).apply(
